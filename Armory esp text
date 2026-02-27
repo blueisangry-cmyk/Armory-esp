@@ -1,0 +1,405 @@
+-- Armory ESP - Inventory + Dropped Items
+local Players = game:GetService("Players")
+local workspace = game:GetService("Workspace")
+local lPlr = Players.LocalPlayer
+local Mouse = lPlr:GetMouse()
+
+local rarityNames = { [1]="Common", [2]="Uncommon", [3]="Rare", [4]="Epic", [5]="Legendary" }
+local rarityColors = {
+    [1] = Color3.fromRGB(200, 200, 200),
+    [2] = Color3.fromRGB(96, 255, 96),
+    [3] = Color3.fromRGB(96, 165, 255),
+    [4] = Color3.fromRGB(192, 96, 255),
+    [5] = Color3.fromRGB(255, 165, 0),
+}
+
+local PlayerDrawings = {}
+local GroundDrawings = {}
+local espEnabled = true
+local groundEspEnabled = true
+
+local entities = workspace:FindFirstChild("Entities")
+local spawnedItems = workspace:FindFirstChild("SpawnedItems")
+
+local function clearPlayerDrawings(name)
+    if PlayerDrawings[name] then
+        for _, d in pairs(PlayerDrawings[name]) do
+            pcall(function() d:Remove() end)
+        end
+        PlayerDrawings[name] = nil
+    end
+end
+
+local function clearAllPlayerDrawings()
+    for name, _ in pairs(PlayerDrawings) do
+        clearPlayerDrawings(name)
+    end
+end
+
+local function clearAllGroundDrawings()
+    for _, d in pairs(GroundDrawings) do
+        pcall(function() d:Remove() end)
+    end
+    GroundDrawings = {}
+end
+
+local function drawInventory()
+    if not entities then return end
+    local allPlayers = Players:GetPlayers()
+
+    for name, _ in pairs(PlayerDrawings) do
+        local found = false
+        for _, p in ipairs(allPlayers) do
+            if p.Name == name then found = true break end
+        end
+        if not found then clearPlayerDrawings(name) end
+    end
+
+    for _, player in ipairs(allPlayers) do
+        if player == lPlr then continue end
+
+        local entity = entities:FindFirstChild(player.Name)
+        if not entity then clearPlayerDrawings(player.Name) continue end
+
+        local hrp = entity:FindFirstChild("HumanoidRootPart")
+        if not hrp then clearPlayerDrawings(player.Name) continue end
+
+        local screenPos, onScreen = WorldToScreen(hrp.Position + Vector3.new(0, 3.5, 0))
+
+        if not onScreen then
+            if PlayerDrawings[player.Name] then
+                for _, d in pairs(PlayerDrawings[player.Name]) do
+                    d.Visible = false
+                end
+            end
+            continue
+        end
+
+        local lines = {}
+
+        local backpack = player:FindFirstChild("Backpack")
+        if backpack then
+            for _, item in ipairs(backpack:GetChildren()) do
+                if item:IsA("Tool") then
+                    local r = tonumber(item:GetAttribute("Rarity"))
+                    if r then
+                        table.insert(lines, {
+                            text = item.Name .. " [" .. (rarityNames[r] or "?") .. "]",
+                            color = rarityColors[r] or Color3.fromRGB(255,255,255)
+                        })
+                    end
+                end
+            end
+        end
+
+        local wc = entity:FindFirstChild("WeaponContainer")
+        if wc then
+            for _, item in ipairs(wc:GetChildren()) do
+                local r = tonumber(item:GetAttribute("Rarity"))
+                table.insert(lines, {
+                    text = "[E] " .. item.Name .. " [" .. (rarityNames[r] or "?") .. "]",
+                    color = rarityColors[r] or Color3.fromRGB(255,255,255)
+                })
+            end
+        end
+
+        if #lines == 0 then continue end
+
+        if not PlayerDrawings[player.Name] or #PlayerDrawings[player.Name] ~= #lines then
+            clearPlayerDrawings(player.Name)
+            PlayerDrawings[player.Name] = {}
+            for i = 1, #lines do
+                local d = Drawing.new("Text")
+                d.Outline = true
+                d.Center = true
+                d.Font = Drawing.Fonts.System
+                d.Size = 12
+                d.Visible = false
+                table.insert(PlayerDrawings[player.Name], d)
+            end
+        end
+
+        local startY = screenPos.Y - (#lines * 14)
+        for i, line in ipairs(lines) do
+            local d = PlayerDrawings[player.Name][i]
+            d.Text = line.text
+            d.Color = line.color
+            d.Position = Vector2.new(screenPos.X, startY + (i-1) * 14)
+            d.Visible = true
+        end
+    end
+end
+
+-- Pre-create ground item drawing pool (max 100 items * 2 drawings each)
+local GROUND_MAX = 100
+local groundPool = { texts = {}, dots = {} }
+for i = 1, GROUND_MAX do
+    local t = Drawing.new("Text")
+    t.Outline = true
+    t.Center = true
+    t.Font = Drawing.Fonts.System
+    t.Size = 12
+    t.Color = Color3.fromRGB(255, 200, 50)
+    t.Visible = false
+    table.insert(groundPool.texts, t)
+
+    local d = Drawing.new("Circle")
+    d.Radius = 3
+    d.Color = Color3.fromRGB(255, 200, 50)
+    d.Filled = true
+    d.Thickness = 1
+    d.Visible = false
+    table.insert(groundPool.dots, d)
+end
+
+-- Map FillColor RGB to rarity name and color
+local function getRarityFromColor(fill)
+    if not fill then return "?", Color3.fromRGB(255,255,255) end
+    local r, g, b = fill.r, fill.g, fill.b
+    if r == 128 and g == 128 and b == 128 then return "Common",    Color3.fromRGB(200,200,200) end
+    if r == 82  and g == 177 and b == 65  then return "Uncommon",  Color3.fromRGB(96,255,96)   end
+    if r == 0   and g == 98  and b == 255 then return "Rare",      Color3.fromRGB(96,165,255)  end
+    if r == 228 and g == 121 and b == 255 then return "Epic",      Color3.fromRGB(192,96,255)  end
+    if r == 255 and g == 128 and b == 0   then return "Legendary", Color3.fromRGB(255,165,0)   end
+    return "?", Color3.fromRGB(255,255,255)
+end
+
+local lastGroundCount = 0
+
+local function drawGroundItems()
+    if not spawnedItems then
+        spawnedItems = workspace:FindFirstChild("SpawnedItems")
+        if not spawnedItems then return end
+    end
+
+    local poolIndex = 1
+
+    for _, item in ipairs(spawnedItems:GetChildren()) do
+        if poolIndex > GROUND_MAX then break end
+
+        local gunName = nil
+        local position = item.Position
+        local fill = item:GetAttribute("FillColor")
+
+        for _, child in ipairs(item:GetChildren()) do
+            if child:IsA("Model") and child.Name ~= "Prompt" and child.Name ~= "Root" and child.Name ~= "Weld" and child.Name ~= "Highlight" then
+                gunName = child.Name
+                local root = child:FindFirstChild("Root") or child:FindFirstChildOfClass("BasePart")
+                if root then position = root.Position end
+                break
+            end
+        end
+
+        if not gunName then continue end
+
+        local screenPos, onScreen = WorldToScreen(position)
+
+        local t = groundPool.texts[poolIndex]
+        local d = groundPool.dots[poolIndex]
+
+        if onScreen then
+            local dist = 0
+            local myEntity = entities and entities:FindFirstChild(lPlr.Name)
+            local myRoot = myEntity and (myEntity:FindFirstChild("HumanoidRootPart") or myEntity:FindFirstChild("Torso"))
+            if myRoot then
+                local dx = myRoot.Position.X - position.X
+                local dy = myRoot.Position.Y - position.Y
+                local dz = myRoot.Position.Z - position.Z
+                dist = math.floor(math.sqrt(dx*dx + dy*dy + dz*dz))
+            end
+
+            local rarityName, rarityColor = getRarityFromColor(fill)
+            t.Text = gunName .. " [" .. rarityName .. "] " .. dist .. "m"
+            t.Color = rarityColor
+            t.Position = Vector2.new(screenPos.X, screenPos.Y - 14)
+            t.Visible = true
+            d.Color = rarityColor
+            d.Position = screenPos
+            d.Visible = true
+        else
+            t.Visible = false
+            d.Visible = false
+        end
+
+        poolIndex = poolIndex + 1
+    end
+
+    local currentCount = poolIndex - 1
+    if currentCount < lastGroundCount then
+        for i = currentCount + 1, lastGroundCount do
+            groundPool.texts[i].Visible = false
+            groundPool.dots[i].Visible = false
+        end
+    end
+    lastGroundCount = currentCount
+end
+
+-- GUI
+local guiPos = Vector2.new(50, 50)
+
+local TitleBar = Drawing.new("Square")
+TitleBar.Visible = true
+TitleBar.Transparency = 1
+TitleBar.Color = Color3.fromHex("#111921")
+TitleBar.Position = guiPos
+TitleBar.Size = Vector2.new(180, 25)
+TitleBar.Filled = true
+TitleBar.ZIndex = 10
+
+local TitleBorder = Drawing.new("Square")
+TitleBorder.Visible = true
+TitleBorder.Transparency = 1
+TitleBorder.Color = Color3.fromHex("#8f8f8f")
+TitleBorder.Position = guiPos
+TitleBorder.Size = Vector2.new(180, 25)
+TitleBorder.Filled = false
+TitleBorder.Thickness = 1
+TitleBorder.ZIndex = 11
+
+local TitleText = Drawing.new("Text")
+TitleText.Visible = true
+TitleText.Text = "Armory ESP"
+TitleText.Size = 16
+TitleText.Color = Color3.fromRGB(255, 255, 255)
+TitleText.Position = Vector2.new(guiPos.X + 90, guiPos.Y + 4)
+TitleText.Center = true
+TitleText.Outline = true
+TitleText.Font = Drawing.Fonts.SystemBold
+TitleText.ZIndex = 12
+
+local BgPanel = Drawing.new("Square")
+BgPanel.Visible = true
+BgPanel.Transparency = 0.5
+BgPanel.Color = Color3.fromHex("#000000")
+BgPanel.Position = Vector2.new(guiPos.X, guiPos.Y + 25)
+BgPanel.Size = Vector2.new(180, 55)
+BgPanel.Filled = true
+BgPanel.ZIndex = 9
+
+-- Inventory toggle
+local InvBox = Drawing.new("Square")
+InvBox.Visible = true
+InvBox.Transparency = 1
+InvBox.Color = Color3.fromHex("#808080")
+InvBox.Thickness = 2
+InvBox.Filled = false
+InvBox.Size = Vector2.new(16, 16)
+InvBox.Position = Vector2.new(guiPos.X + 10, guiPos.Y + 32)
+InvBox.ZIndex = 11
+
+local InvInner = Drawing.new("Square")
+InvInner.Visible = espEnabled
+InvInner.Transparency = 1
+InvInner.Color = Color3.fromHex("#07a5f0")
+InvInner.Filled = true
+InvInner.Size = Vector2.new(16, 16)
+InvInner.Position = Vector2.new(guiPos.X + 10, guiPos.Y + 32)
+InvInner.ZIndex = 10
+
+local InvLabel = Drawing.new("Text")
+InvLabel.Visible = true
+InvLabel.Text = "Inventory ESP"
+InvLabel.Size = 14
+InvLabel.Color = Color3.fromRGB(255, 255, 255)
+InvLabel.Position = Vector2.new(guiPos.X + 32, guiPos.Y + 33)
+InvLabel.Center = false
+InvLabel.Outline = true
+InvLabel.Font = Drawing.Fonts.System
+InvLabel.ZIndex = 11
+
+-- Ground items toggle
+local GroundBox = Drawing.new("Square")
+GroundBox.Visible = true
+GroundBox.Transparency = 1
+GroundBox.Color = Color3.fromHex("#808080")
+GroundBox.Thickness = 2
+GroundBox.Filled = false
+GroundBox.Size = Vector2.new(16, 16)
+GroundBox.Position = Vector2.new(guiPos.X + 10, guiPos.Y + 55)
+GroundBox.ZIndex = 11
+
+local GroundInner = Drawing.new("Square")
+GroundInner.Visible = groundEspEnabled
+GroundInner.Transparency = 1
+GroundInner.Color = Color3.fromHex("#07a5f0")
+GroundInner.Filled = true
+GroundInner.Size = Vector2.new(16, 16)
+GroundInner.Position = Vector2.new(guiPos.X + 10, guiPos.Y + 55)
+GroundInner.ZIndex = 10
+
+local GroundLabel = Drawing.new("Text")
+GroundLabel.Visible = true
+GroundLabel.Text = "Ground Items"
+GroundLabel.Size = 14
+GroundLabel.Color = Color3.fromRGB(255, 255, 255)
+GroundLabel.Position = Vector2.new(guiPos.X + 32, guiPos.Y + 56)
+GroundLabel.Center = false
+GroundLabel.Outline = true
+GroundLabel.Font = Drawing.Fonts.System
+GroundLabel.ZIndex = 11
+
+local dragging = false
+local dragStart = nil
+local startPos = nil
+local lastMouse1 = false
+
+local function moveGui(newPos)
+    TitleBar.Position = newPos
+    TitleBorder.Position = newPos
+    TitleText.Position = Vector2.new(newPos.X + 90, newPos.Y + 4)
+    BgPanel.Position = Vector2.new(newPos.X, newPos.Y + 25)
+    InvBox.Position = Vector2.new(newPos.X + 10, newPos.Y + 32)
+    InvInner.Position = Vector2.new(newPos.X + 10, newPos.Y + 32)
+    InvLabel.Position = Vector2.new(newPos.X + 32, newPos.Y + 33)
+    GroundBox.Position = Vector2.new(newPos.X + 10, newPos.Y + 55)
+    GroundInner.Position = Vector2.new(newPos.X + 10, newPos.Y + 55)
+    GroundLabel.Position = Vector2.new(newPos.X + 32, newPos.Y + 56)
+end
+
+notify("Armory ESP Loaded", "Matcha", 3)
+print("Armory ESP loaded!")
+
+while true do
+    wait(0.005)
+    if isrbxactive() then
+        local mouse1 = ismouse1pressed()
+        local mPos = Vector2.new(Mouse.X, Mouse.Y)
+
+        if espEnabled then drawInventory() else clearAllPlayerDrawings() end
+        if groundEspEnabled then drawGroundItems() else clearAllGroundDrawings() end
+
+        if mouse1 and not lastMouse1 then
+            -- Inventory toggle
+            if mPos.X >= InvBox.Position.X and mPos.X <= InvBox.Position.X + 16 and
+               mPos.Y >= InvBox.Position.Y and mPos.Y <= InvBox.Position.Y + 16 then
+                espEnabled = not espEnabled
+                InvInner.Visible = espEnabled
+                if not espEnabled then clearAllPlayerDrawings() end
+            end
+            -- Ground toggle
+            if mPos.X >= GroundBox.Position.X and mPos.X <= GroundBox.Position.X + 16 and
+               mPos.Y >= GroundBox.Position.Y and mPos.Y <= GroundBox.Position.Y + 16 then
+                groundEspEnabled = not groundEspEnabled
+                GroundInner.Visible = groundEspEnabled
+                if not groundEspEnabled then
+                    for i = 1, GROUND_MAX do
+                        groundPool.texts[i].Visible = false
+                        groundPool.dots[i].Visible = false
+                    end
+                end
+            end
+            -- Drag
+            if mPos.X >= TitleBar.Position.X and mPos.X <= TitleBar.Position.X + 180 and
+               mPos.Y >= TitleBar.Position.Y and mPos.Y <= TitleBar.Position.Y + 25 then
+                dragging = true
+                dragStart = mPos
+                startPos = TitleBar.Position
+            end
+        end
+
+        if not mouse1 and lastMouse1 then dragging = false end
+        if dragging and mouse1 then moveGui(startPos + (mPos - dragStart)) end
+
+        lastMouse1 = mouse1
+    end
+end
